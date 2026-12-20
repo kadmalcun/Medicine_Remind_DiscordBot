@@ -289,6 +289,10 @@ class MedicineBot(commands.Bot):
         self._dose_task = None  # 次の1錠を通知するタスク
         self.cycle_messages: list = []  # 片付け対象のその日のメッセージ
         self.summary = None  # 完了時に残す1行（取り消されたら None）
+        self.summary_missed = False  # その1行が、持ち越しの出た日の記録か
+        self.cycle_closed = False  # 締めでその日を終え、次の定刻を待っているか
+        self.missed_line_view = None  # 持ち越しの出た日の1行に付けた「飲んだ」ボタン
+        self._latest_summary = None  # 起動時の掃除で見つけた、いちばん新しい記録の行
 
     @property
     def total_doses(self):
@@ -321,6 +325,8 @@ class MedicineBot(commands.Bot):
                 self.summary = None
                 await self.finish_cycle()
             self.summary = None
+            self.cycle_closed = False
+            await self.close_missed_line()
             self.is_taken = False
             self.is_home_waiting = False
             self.dose_records = []
@@ -408,8 +414,12 @@ class MedicineBot(commands.Bot):
             return
         try:
             async for message in channel.history(limit=CLEANUP_HISTORY_LIMIT):
-                if message.author == self.user and not message.content.startswith(SUMMARY_PREFIX):
+                if message.author != self.user:
+                    continue
+                if not message.content.startswith(SUMMARY_PREFIX):
                     await self._delete_messages([message])
+                elif self._latest_summary is None:
+                    self._latest_summary = message
         except discord.Forbidden:
             print("⚠️ メッセージ履歴を読む権限がないため、古い通知を削除できませんでした")
 
@@ -432,7 +442,17 @@ class MedicineBot(commands.Bot):
             self.dose_records = []
 
         if not state["in_period"]:
+            self.cycle_closed = True
+            # 再起動前に残した持ち越しの1行に、「飲んだ」ボタンを付け直す
+            closed_start, _ = cycle_bounds(now, self.remind_time)
+            line = self._latest_summary
+            if (self.missed_line_view is None and self.missed_doses > 0 and line
+                    and line.content.startswith(f"{SUMMARY_PREFIX} {closed_start:%m/%d} ")):
+                await self.attach_missed_line(line)
             return
+        # 止まっている間に締めを過ぎ、定刻のあとに起動した場合は、もう今日の分を記録する時間帯
+        self.cycle_closed = False
+        await self.close_missed_line()
         self.is_taken = state["is_taken"]
         self.dose_records = list(state["doses"])
         if state["dose_until"]:
@@ -446,6 +466,14 @@ class MedicineBot(commands.Bot):
             self.is_home_waiting = True
             self._home_task = asyncio.create_task(self._home_reminder(state["home_until"]))
             status = f"家に帰って飲む（{state['home_until']:%H:%M} に再通知）"
+            # 起動時の掃除で「家に帰って飲む」のメッセージも消えているので、「飲んだ」ボタンを出し直す
+            channel = self.get_channel(CHANNEL_ID)
+            if channel:
+                view = HomeTakenView(self)
+                view.message = await channel.send(
+                    f"🏠 「家に帰って飲む」の待ち中です。**{state['home_until']:%H:%M}** に再通知します。", view=view
+                )
+                self.track_message(view.message)
         elif state["snooze_until"]:
             until, hours = state["snooze_until"]
             self.is_snoozed = True
@@ -464,9 +492,11 @@ class MedicineBot(commands.Bot):
     async def record_missed(self, cycle_start):
         """締めの時点で残っていた錠数を記録し、翌日に持ち越す"""
         self.summary = self.summary_line(cycle_start)
+        self.summary_missed = True
         taken, remaining = self.taken_doses, self.remaining_doses
         self.missed_doses = remaining
         self.is_dose_waiting = False
+        self.cycle_closed = True
         await self.record_event("missed", detail={"missed_doses": remaining, "cycle": f"{cycle_start:%Y-%m-%d}", "taken_doses": taken})
         await self.finish_cycle()
 
@@ -523,8 +553,33 @@ class MedicineBot(commands.Bot):
         await self._delete_messages(messages)
         channel = self.get_channel(CHANNEL_ID)
         if channel and self.summary:
-            await channel.send(self.summary)
+            if self.summary_missed and self.missed_doses > 0:
+                # 持ち越しの出た日は、遅れて飲んだときに押せる「飲んだ」ボタンを付ける
+                await self.close_missed_line()
+                view = MissedLineView(self)
+                view.message = await channel.send(self.summary, view=view)
+                self.missed_line_view = view
+            else:
+                await channel.send(self.summary)
         self.summary = None
+        self.summary_missed = False
+
+    async def attach_missed_line(self, message):
+        """持ち越しの出た日の1行（message）に「飲んだ」ボタンを付ける"""
+        view = MissedLineView(self)
+        try:
+            await message.edit(view=view)
+        except (discord.NotFound, discord.HTTPException):
+            return
+        view.message = message
+        self.missed_line_view = view
+
+    async def close_missed_line(self):
+        """持ち越しの1行から「飲んだ」ボタンを外す（次の定刻で今日の分に数えるため）"""
+        view, self.missed_line_view = self.missed_line_view, None
+        if view:
+            await self._disable_views([view])
+            view.stop()
 
     async def save_config(self):
         """現在の設定を config.json に保存する"""
@@ -603,7 +658,8 @@ class MedicineBot(commands.Bot):
 
     async def record_doses(self, user, count):
         """count 錠飲んだことを記録し、(知らせる文, 取り消しの View) を返す。記録できなければ None"""
-        if self.is_taken or self.is_home_waiting or self.is_dose_waiting:
+        # 「家に帰って飲む」の待ち中も記録できる（22時より前に帰って飲んだとき）
+        if self.is_taken or self.is_dose_waiting or self.cycle_closed:
             return None
         count = max(1, min(count, self.remaining_doses))
         total, prev_missed = self.total_doses, self.missed_doses
@@ -612,6 +668,7 @@ class MedicineBot(commands.Bot):
         now = datetime.now().astimezone()
         self._cancel_snooze()
         self._cancel_home()
+        self.is_home_waiting = False
         self.dose_records.append((now, user.display_name, count))
         name = user.display_name
 
@@ -640,6 +697,30 @@ class MedicineBot(commands.Bot):
         else:
             text += f"今日はもう通知しません。残りの{remaining}錠は、明日の分と合わせてお知らせします。"
         return text, UndoActionView(self, action_type="dose")
+
+    async def record_late_dose(self, user):
+        """締めで持ち越したあと、次の定刻までに遅れて飲んだ1錠を記録し、持ち越しを1減らす
+
+        持ち越しの1行に書き足す文を返す。記録できなければ None。
+        """
+        if not self.cycle_closed or self.missed_doses == 0:
+            return None
+        prev = self.missed_doses
+        self.missed_doses -= 1
+        await self.record_event("late_taken", user=user, detail={
+            "missed_doses": self.missed_doses, "prev_missed_doses": prev, "count": 1,
+        })
+        now = datetime.now().astimezone()
+        rest = f"持ち越しは残り{self.missed_doses}錠" if self.missed_doses else "持ち越しはなくなりました"
+        return f"↳ {now:%m/%d %H:%M} {user.display_name} が遅れて1錠飲みました（{rest}）"
+
+    async def undo_late_dose(self, user, restore_missed):
+        """遅れて飲んだ記録を取り消す。取り消せたら True"""
+        if not self.cycle_closed or self.missed_doses != restore_missed - 1:
+            return False
+        self.missed_doses = restore_missed
+        await self.record_event("undo_late", user=user, detail={"missed_doses": restore_missed})
+        return True
 
     def _cancel_snooze(self):
         """実行中のスヌーズタスクをキャンセルし、スヌーズ状態を解除する"""
@@ -783,7 +864,7 @@ class MedicineView(discord.ui.View):
         self.bot._cancel_home()
         self.bot._home_task = asyncio.create_task(self.bot._home_reminder())
         await self.bot.record_event("home", user=interaction.user)
-        undo_view = UndoActionView(self.bot, action_type="home")
+        undo_view = HomeUndoView(self.bot)
         await self.disable_all_buttons(
             interaction,
             f"🏠 {interaction.user.display_name} が「家に帰って飲む」を設定しました。**{HOME_REMIND_HOUR}:00** に再通知します。",
@@ -918,6 +999,93 @@ class SnoozeSelectView(discord.ui.View):
     async def on_timeout(self):
         pass
 
+async def record_home_taken(bot, interaction, home_view):
+    """「家に帰って飲む」の待ち中に「飲んだ」が押されたときの処理"""
+    result = await bot.record_doses(interaction.user, 1)
+    if result is None:
+        home_view.clear_items()
+        await interaction.response.edit_message(view=home_view)
+        await interaction.followup.send("✋ 今日の服薬は既に記録済みです。", ephemeral=True)
+        return
+    home_view.stop()
+    home_view.clear_items()
+    await interaction.response.edit_message(view=home_view)
+    text, undo_view = result
+    followup = await interaction.followup.send(text, view=undo_view, wait=True)
+    undo_view.message = followup
+    bot.track_message(followup)
+
+
+class HomeTakenView(discord.ui.View):
+    """「家に帰って飲む」の待ち中に置く「飲んだ」ボタン（22時より前に帰って飲んだとき）"""
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.message = None
+
+    @discord.ui.button(label="飲んだ ✅", style=discord.ButtonStyle.success)
+    async def taken(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await record_home_taken(self.bot, interaction, self)
+
+
+class MissedLineView(discord.ui.View):
+    """持ち越しの出た日の1行に付ける「飲んだ」ボタン（締めのあと、遅れて飲んだとき）"""
+    def __init__(self, bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.message = None
+
+    @discord.ui.button(label="飲んだ ✅", style=discord.ButtonStyle.success)
+    async def taken(self, interaction: discord.Interaction, button: discord.ui.Button):
+        bot = self.bot
+        prev = bot.missed_doses
+        note = await bot.record_late_dose(interaction.user)
+        if note is None:
+            if not bot.cycle_closed:
+                reason = "✋ 今日の分の通知が始まったので、ここからは記録できません。通知のボタンを押してください。"
+            else:
+                reason = "✋ 持ち越している分はありません。"
+            await interaction.response.send_message(reason, ephemeral=True)
+            return
+        before = interaction.message.content  # 取り消したときに戻す1行
+        if bot.missed_doses == 0:
+            self.clear_items()
+        await interaction.response.edit_message(content=f"{before}\n{note}", view=self)
+        if bot.missed_doses == 0:
+            self.stop()
+            if bot.missed_line_view is self:
+                bot.missed_line_view = None
+        undo = LateUndoView(bot, prev, interaction.message, before)
+        await interaction.followup.send("✅ 記録しました。", view=undo, ephemeral=True)
+
+
+class LateUndoView(discord.ui.View):
+    """遅れて飲んだ記録の取り消しボタン（押した人にだけ見える）"""
+    def __init__(self, bot, restore_missed, line_message, line_content):
+        super().__init__(timeout=60)
+        self.bot = bot
+        self.restore_missed = restore_missed
+        self.line_message = line_message
+        self.line_content = line_content  # 書き足す前の1行
+
+    @discord.ui.button(label="取り消す ↩️", style=discord.ButtonStyle.danger)
+    async def undo(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        if not await self.bot.undo_late_dose(interaction.user, self.restore_missed):
+            await interaction.response.edit_message(content="✋ 取り消せませんでした（今日の分の通知が始まったか、そのあとにも記録があります）。", view=None)
+            return
+        await interaction.response.edit_message(content="↩️ 取り消しました。", view=None)
+        # 書き足す前の1行に戻し、ボタンを付け直す
+        await self.bot.close_missed_line()
+        view = MissedLineView(self.bot)
+        try:
+            await self.line_message.edit(content=self.line_content, view=view)
+        except (discord.NotFound, discord.HTTPException):
+            return
+        view.message = self.line_message
+        self.bot.missed_line_view = view
+
+
 class UndoActionView(discord.ui.View):
     """完了・家帰って飲む設定の取り消しボタン"""
     def __init__(self, bot, action_type, restore_missed=0):
@@ -960,6 +1128,15 @@ class UndoActionView(discord.ui.View):
         await self.bot.send_reminder(self.bot.reminder_text("💊 **通知を再開しました！**", with_home=True), kind="resume")
 
     async def on_timeout(self):
+        if self.action_type == "home" and self.bot.is_home_waiting and self.message:
+            # 取り消しの期限が過ぎても、22時までは「飲んだ」ボタンを残す
+            view = HomeTakenView(self.bot)
+            try:
+                await self.message.edit(view=view)
+                view.message = self.message
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return
         if self.action_type == "taken":
             # 取り消し期限（60秒）が過ぎたら、その日の通知を片付けて1行だけ残す
             await self.bot.finish_cycle()
@@ -971,6 +1148,16 @@ class UndoActionView(discord.ui.View):
                 await self.message.edit(view=self)
             except (discord.NotFound, discord.HTTPException):
                 pass
+
+class HomeUndoView(UndoActionView):
+    """「家に帰って飲む」を押したあとのボタン。取り消し（60秒）と「飲んだ」"""
+    def __init__(self, bot):
+        super().__init__(bot, action_type="home")
+
+    @discord.ui.button(label="飲んだ ✅", style=discord.ButtonStyle.success)
+    async def taken(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await record_home_taken(self.bot, interaction, self)
+
 
 if __name__ == "__main__":
     bot.run(TOKEN)
